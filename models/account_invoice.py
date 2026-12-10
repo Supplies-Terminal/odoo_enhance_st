@@ -9,6 +9,7 @@ from datetime import datetime, time
 import pytz
 
 import logging
+import json
 _logger = logging.getLogger(__name__)
 
 
@@ -345,25 +346,38 @@ class AccountInvoice(models.Model):
 
         if currency != seller.currency_id or any(m.currency_id != currency for m in sources):
             raise UserError(_('Daily Settlement currency requires finance review.'))
-        if any(m.date.replace(day=1) != day.replace(day=1) for m in sources):
-            raise UserError(_('A source GL period differs from the Daily Settlement date.'))
         if invalid_legs:
             raise UserError(_('Daily Settlement has a draft, reversal, currency or accounting date requiring review.'))
         if deltas[0] != deltas[1]:
             raise UserError(_('Daily Settlement legs differ. Accounting review is required.'))
 
         delta = deltas[0]
+        # An exempt increment cannot carry a residual tax cent from the booked taxable gross.
+        if has_active_legs and not delta[0] and 0 < abs(delta[2]) <= currency.rounding:
+            _logger.info(
+                'DAILY_SETTLEMENT_TAX_ROUNDING operator=%s seller=%s day=%s currency=%s tax_difference=%s',
+                operator.id, seller.id, day, currency.name, delta[2],
+            )
+            delta = (delta[0], delta[1], 0.0)
         if not any(delta):
             return
         if has_reversal:
             raise UserError(_('Daily Settlement already has an explicit reversal. Finance must review the remaining difference.'))
 
+        # The invoice date defines the settlement scope even when a source posted in another month.
+        cross_period_sources = sources.filtered(lambda m: m.date.replace(day=1) != day.replace(day=1))
+        if cross_period_sources:
+            _logger.info(
+                'DAILY_SETTLEMENT_SOURCE_GL_PERIOD operator=%s seller=%s day=%s sources=%s',
+                operator.id, seller.id, day, [(m.id, m.date) for m in cross_period_sources],
+            )
+
         model = self.sudo().with_context(allowed_company_ids=[operator.id, seller.id])
         with self.env.cr.savepoint():
             if not has_active_legs and sum(delta[:2]) >= 0:
                 pair = (
-                    model._create_settlement_invoice(operator, seller, day, *delta[:2]),
-                    model._create_settlement_bill(seller, operator, day, *delta[:2]),
+                    model._create_settlement_invoice(operator, seller, day, *delta[:2], expected_tax=delta[2]),
+                    model._create_settlement_bill(seller, operator, day, *delta[:2], expected_tax=delta[2]),
                 )
             else:
                 pair = (
@@ -371,17 +385,21 @@ class AccountInvoice(models.Model):
                     model._create_settlement_adjustment_bill(seller, operator, day, *delta[:2]),
                 )
             for leg in pair:
-                # Temporarily report post-validation data to diagnose production mismatches.
+                actual = leg._daily_settlement_totals() if leg else None
+                if (leg and leg.state == 'posted' and leg.date == day and leg.invoice_date == day
+                        and all(currency.is_zero(a-b) for a, b in zip(actual, delta))):
+                    continue
                 _logger.warning(
-                    'DAILY_SETTLEMENT_POST_DIAGNOSTIC operator=%s seller=%s settlement_day=%s '
+                    'DAILY_SETTLEMENT_POST_MISMATCH operator=%s seller=%s settlement_day=%s '
                     'move_id=%s company=%s state=%s invoice_date=%s accounting_date=%s currency=%s '
                     'amount_order=taxable_gross,exempt_gross,tax a=%s b=%s',
                     operator.id, seller.id, day,
                     leg.id if leg else None, leg.company_id.id if leg else None,
                     leg.state if leg else None, leg.invoice_date if leg else None,
                     leg.date if leg else None, currency.name,
-                    leg._daily_settlement_totals() if leg else None, delta,
+                    actual, delta,
                 )
+                raise UserError(_('Daily Settlement source amounts, tax or accounting date did not match.'))
 
     def _update_daily_settlement(self):
         scopes = {
@@ -400,7 +418,35 @@ class AccountInvoice(models.Model):
         posted.with_env(self.env)._update_daily_settlement()
         return posted.with_env(self.env)
 
-    def _create_settlement_invoice(self, operating_company, sales_company, settlement_date, amount_tax, amount_notax):
+    def _apply_daily_settlement_tax_rounding(self, taxable_gross, expected_tax):
+        self.ensure_one()
+        if expected_tax is None:
+            return
+        currency = self.currency_id
+        difference = currency.round(expected_tax - self.amount_tax)
+        if not difference or abs(difference) > currency.rounding:
+            return
+        taxable_line = self.invoice_line_ids.filtered('tax_ids')
+        if len(taxable_line) != 1 or len(taxable_line.tax_ids) != 1:
+            return
+        tax = taxable_line.tax_ids
+        if tax.amount_type != 'percent' or tax.price_include:
+            return
+        if not currency.is_zero(taxable_line.price_total - taxable_gross):
+            return
+
+        # Preserve source net and gross when aggregating individually rounded customer taxes.
+        self.write({'invoice_line_ids': [(1, taxable_line.id, {'price_unit': taxable_gross - expected_tax})]})
+        totals = json.loads(self.tax_totals_json)
+        groups = [group for subtotal in totals['groups_by_subtotal'].values() for group in subtotal]
+        if len(groups) == 1:
+            groups[0]['tax_group_amount'] = expected_tax
+            draft = self.with_context(check_move_validity=False)
+            draft.tax_totals_json = json.dumps(totals)
+            draft._onchange_tax_totals_json()
+
+    def _create_settlement_invoice(self, operating_company, sales_company, settlement_date, amount_tax, amount_notax,
+                                   expected_tax=None):
         """创建新的结算发票"""
         product_with_tax, income_account_tax, taxes = self._get_product_and_accounts(
             operating_company, 'Daily Settlement Products with TAX', 'income'
@@ -447,12 +493,14 @@ class AccountInvoice(models.Model):
                 'invoice_line_ids': invoice_line_ids
             }
             settlement_invoice = self.env['account.move'].with_company(operating_company.id).create(invoice_vals)
+            settlement_invoice._apply_daily_settlement_tax_rounding(amount_tax, expected_tax)
             settlement_invoice.action_post()
             _logger.info(f"Created new settlement Invoice: {settlement_invoice.id}")
             return settlement_invoice
         return None
     
-    def _create_settlement_bill(self, sales_company, operating_company, settlement_date, amount_tax, amount_notax):
+    def _create_settlement_bill(self, sales_company, operating_company, settlement_date, amount_tax, amount_notax,
+                                expected_tax=None):
         """创建新的结算账单"""
         product_with_tax_sales, expense_account_tax, supplier_taxes = self._get_product_and_accounts(
             sales_company, 'Daily Settlement Products with TAX', 'expense'
@@ -499,6 +547,7 @@ class AccountInvoice(models.Model):
                 'invoice_line_ids': invoice_line_ids
             }
             settlement_bill = self.env['account.move'].with_company(sales_company.id).create(bill_vals)
+            settlement_bill._apply_daily_settlement_tax_rounding(amount_tax, expected_tax)
             settlement_bill.action_post()
             _logger.info(f"Created new settlement Bill: {settlement_bill.id}")
             return settlement_bill
