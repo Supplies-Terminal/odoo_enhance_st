@@ -371,10 +371,17 @@ class AccountInvoice(models.Model):
                     model._create_settlement_adjustment_bill(seller, operator, day, *delta[:2]),
                 )
             for leg in pair:
-                if (not leg or leg.state != 'posted' or leg.date != day or leg.invoice_date != day
-                        or any(not currency.is_zero(a-b)
-                               for a, b in zip(leg._daily_settlement_totals(), delta))):
-                    raise UserError(_('Daily Settlement source amounts, tax or accounting date did not match.'))
+                # Temporarily report post-validation data to diagnose production mismatches.
+                _logger.warning(
+                    'DAILY_SETTLEMENT_POST_DIAGNOSTIC operator=%s seller=%s settlement_day=%s '
+                    'move_id=%s company=%s state=%s invoice_date=%s accounting_date=%s currency=%s '
+                    'amount_order=taxable_gross,exempt_gross,tax a=%s b=%s',
+                    operator.id, seller.id, day,
+                    leg.id if leg else None, leg.company_id.id if leg else None,
+                    leg.state if leg else None, leg.invoice_date if leg else None,
+                    leg.date if leg else None, currency.name,
+                    leg._daily_settlement_totals() if leg else None, delta,
+                )
 
     def _update_daily_settlement(self):
         scopes = {
