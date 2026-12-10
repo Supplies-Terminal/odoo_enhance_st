@@ -3,6 +3,7 @@
 
 from odoo import models, fields, api, _
 from odoo.exceptions import AccessError, UserError, ValidationError
+from psycopg2 import OperationalError
 from pytz import timezone
 from datetime import datetime, time
 import pytz
@@ -46,7 +47,7 @@ class AccountInvoice(models.Model):
     @api.model
     def create(self, vals):
         move = super(AccountInvoice, self).create(vals)
-        if move.operating_company_id:
+        if move.state == 'posted' and not self.env.context.get('defer_daily_settlement'):
             move._update_daily_settlement()
         return move
 
@@ -57,10 +58,24 @@ class AccountInvoice(models.Model):
             for record in self:
                 old_invoice_dates[record.id] = record.invoice_date
         
+        settlement_fields = {'state', 'invoice_date', 'date', 'operating_company_id', 'invoice_line_ids',
+                             'line_ids', 'move_type', 'partner_id', 'company_id', 'currency_id'}
+        update_settlement = not self.env.context.get('defer_daily_settlement') and bool(settlement_fields & vals.keys())
+        old_scopes = {
+            (operator.id, move.company_id.id, move.invoice_date)
+            for move in self.filtered(lambda m: m.state == 'posted' and m.invoice_date)
+            for operator in [move._daily_settlement_operator()] if operator and operator != move.company_id
+        } if update_settlement else set()
         res = super(AccountInvoice, self).write(vals)
+        if old_scopes:
+            companies = self.env['res.company']
+            new_scopes = {(m._daily_settlement_operator().id, m.company_id.id, m.invoice_date)
+                          for m in self if m.state == 'posted' and m.invoice_date}
+            for operator, seller, day in sorted(old_scopes - new_scopes, key=lambda q: (q[1], q[0], q[2])):
+                self._daily_settlement_scope(companies.browse(operator), companies.browse(seller), day)
+        if update_settlement:
+            self._update_daily_settlement()
         for record in self:
-            if record.operating_company_id:
-                record._update_daily_settlement()
             
             # 只处理两个关键事件：reset to draft 和 confirm invoice
             if 'state' in vals:
@@ -68,6 +83,8 @@ class AccountInvoice(models.Model):
                     if vals['state'] in ['draft', 'posted']:
                         # 统一处理发票状态变化
                         record._handle_invoice_state_change()
+                except OperationalError:
+                    raise
                 except Exception as e:
                     _logger.error(f"处理发票 {record.id} 状态变化时出错: {str(e)}")
                     # 如果是不平衡账单错误或其他关键错误，应该阻止发票状态变化
@@ -97,6 +114,8 @@ class AccountInvoice(models.Model):
                         record._handle_invoice_state_change(target_date=new_date)
                         
                         _logger.info(f"发票 {record.id} 日期修改后的账单更新完成")
+                    except OperationalError:
+                        raise
                     except Exception as e:
                         _logger.error(f"处理发票 {record.id} 日期修改后的账单更新时出错: {str(e)}")
         return res
@@ -228,221 +247,152 @@ class AccountInvoice(models.Model):
             ('state', 'in', ['draft', 'posted']),
         ])
 
-    def _update_daily_settlement(self):
-        """更新每日结算单"""
-        _logger.info("-----更新每日结算单--------")
-        for record in self:
-            settlement_date = record.invoice_date
-            if not settlement_date:
-                continue
-    
-            operating_company = record.operating_company_id
-            sales_company = record.company_id
+    def _daily_settlement_operator(self):
+        self.ensure_one()
+        if self.move_type == 'out_invoice':
+            return self.operating_company_id
+        if self.move_type == 'out_refund':
+            return self.operating_company_id or self.reversed_entry_id.operating_company_id
+        return self.env['res.company']
 
-            _logger.info(f"Invoice: {record.id} {record.name} {record.invoice_date}")
-            
-            _logger.info(f"Operating company: {operating_company.id} {operating_company.name}")
-            _logger.info(f"Sales company: {sales_company.id} {sales_company.name}")
-    
-            # 查询结算发票和账单（可能返回多条记录）
-            settlement_invoices = self._get_settlement_move(
-                operating_company, 'out_invoice', sales_company.partner_id.id, 'Daily Settlement', settlement_date
+    def _daily_settlement_sources(self, operator, seller, day):
+        return self.sudo().search([
+            ('company_id', '=', seller.id), ('invoice_date', '=', day),
+            ('state', '=', 'posted'),
+            '|', '&', ('move_type', '=', 'out_invoice'), ('operating_company_id', '=', operator.id),
+            '&', ('move_type', '=', 'out_refund'),
+            '|', ('operating_company_id', '=', operator.id),
+            '&', ('operating_company_id', '=', False), ('reversed_entry_id.operating_company_id', '=', operator.id),
+        ])
+
+    def _daily_settlement_totals(self):
+        """Return signed taxable gross, exempt gross and posted tax."""
+        taxable = exempt = tax = 0.0
+        for move in self:
+            sign = -1 if move.move_type in ('out_refund', 'in_refund') else 1
+            exempt_gross = sum(
+                line.price_total for line in move.invoice_line_ids
+                if not line.display_type and not line.tax_ids.flatten_taxes_hierarchy().filtered('amount')
             )
-            settlement_bills = self._get_settlement_move(
-                sales_company, 'in_invoice', operating_company.partner_id.id, 'Daily Settlement', settlement_date
-            )
-            
-            # 步骤1：删除not paid的结算发票和账单
-            # 对于not paid的记录（amount_residual == amount_total），可以删除并重新生成
-            # 对于paid/partially paid/in payment的记录，需要保留并创建adjustment
-            
-            # 处理结算发票：删除not paid的记录
-            paid_settlement_invoices = []
-            if settlement_invoices:
-                _logger.info(f"Found {len(settlement_invoices)} existing Invoice(s), checking payment status")
-                for settlement_invoice in settlement_invoices:
-                    # 判断是否已付款：amount_residual < amount_total 表示已付款或部分付款
-                    is_paid = settlement_invoice.state == 'posted' and settlement_invoice.amount_residual < settlement_invoice.amount_total
-                    
-                    if is_paid:
-                        _logger.info(f"Invoice {settlement_invoice.id} is paid/partially paid (residual: {settlement_invoice.amount_residual}, total: {settlement_invoice.amount_total}), will keep and create adjustment")
-                        paid_settlement_invoices.append(settlement_invoice)
-                    else:
-                        # not paid的记录可以删除
-                        _logger.info(f"Invoice {settlement_invoice.id} is not paid, deleting it")
-                        try:
-                            # 如果已过账，需要先取消过账
-                            if settlement_invoice.state == 'posted':
-                                _logger.info(f"Invoice {settlement_invoice.id} is posted, reverting to draft first")
-                                # 先解除对账
-                                for line in settlement_invoice.line_ids:
-                                    if line.reconciled:
-                                        line.remove_move_reconcile()
-                                # 取消过账
-                                settlement_invoice.button_draft()
-                                _logger.info(f"Invoice {settlement_invoice.id} reverted to draft")
-                            
-                            # 如果是draft状态，也需要解除对账
-                            if settlement_invoice.state == 'draft':
-                                for line in settlement_invoice.line_ids:
-                                    if line.reconciled:
-                                        line.remove_move_reconcile()
-                            
-                            # 如果已有编号，先清空编号
-                            if settlement_invoice.name and settlement_invoice.name != '/':
-                                settlement_invoice.name = '/'
-                            
-                            # 删除发票
-                            invoice_id = settlement_invoice.id
-                            settlement_invoice.unlink()
-                            _logger.info(f"Invoice {invoice_id} deleted successfully")
-                        except Exception as e:
-                            _logger.error(f"Failed to delete Invoice {settlement_invoice.id}: {str(e)}")
-            
-            # 处理结算账单：删除not paid的记录
-            paid_settlement_bills = []
-            if settlement_bills:
-                _logger.info(f"Found {len(settlement_bills)} existing Bill(s), checking payment status")
-                for settlement_bill in settlement_bills:
-                    # 判断是否已付款：amount_residual < amount_total 表示已付款或部分付款
-                    is_paid = settlement_bill.state == 'posted' and settlement_bill.amount_residual < settlement_bill.amount_total
-                    
-                    if is_paid:
-                        _logger.info(f"Bill {settlement_bill.id} is paid/partially paid (residual: {settlement_bill.amount_residual}, total: {settlement_bill.amount_total}), will keep and create adjustment")
-                        paid_settlement_bills.append(settlement_bill)
-                    else:
-                        # not paid的记录可以删除
-                        _logger.info(f"Bill {settlement_bill.id} is not paid, deleting it")
-                        try:
-                            # 如果已过账，需要先取消过账
-                            if settlement_bill.state == 'posted':
-                                _logger.info(f"Bill {settlement_bill.id} is posted, reverting to draft first")
-                                # 先解除对账
-                                for line in settlement_bill.line_ids:
-                                    if line.reconciled:
-                                        line.remove_move_reconcile()
-                                # 取消过账
-                                settlement_bill.button_draft()
-                                _logger.info(f"Bill {settlement_bill.id} reverted to draft")
-                            
-                            # 如果是draft状态，也需要解除对账
-                            if settlement_bill.state == 'draft':
-                                for line in settlement_bill.line_ids:
-                                    if line.reconciled:
-                                        line.remove_move_reconcile()
-                            
-                            # 如果已有编号，先清空编号
-                            if settlement_bill.name and settlement_bill.name != '/':
-                                settlement_bill.name = '/'
-                            
-                            # 删除账单
-                            bill_id = settlement_bill.id
-                            settlement_bill.unlink()
-                            _logger.info(f"Bill {bill_id} deleted successfully")
-                        except Exception as e:
-                            _logger.error(f"Failed to delete Bill {settlement_bill.id}: {str(e)}")
-            
-            # 步骤2：统计已paid过的结算记录的总额
-            posted_settlement_invoice_amount_tax = 0
-            posted_settlement_invoice_amount_notax = 0
-            for inv in paid_settlement_invoices:
-                _logger.info(f"Calculating amounts for paid Invoice {inv.id}")
-                for line in inv.invoice_line_ids:
-                    if line.tax_ids and any(tax.amount > 0 for tax in line.tax_ids):
-                        posted_settlement_invoice_amount_tax += line.price_unit
-                    else:
-                        posted_settlement_invoice_amount_notax += line.price_unit
-            
-            posted_settlement_bill_amount_tax = 0
-            posted_settlement_bill_amount_notax = 0
-            for bill in paid_settlement_bills:
-                _logger.info(f"Calculating amounts for paid Bill {bill.id}")
-                for line in bill.invoice_line_ids:
-                    if line.tax_ids and any(tax.amount > 0 for tax in line.tax_ids):
-                        posted_settlement_bill_amount_tax += line.price_unit
-                    else:
-                        posted_settlement_bill_amount_notax += line.price_unit
-            
-            _logger.info(f"Paid settlement invoice amounts - tax: {posted_settlement_invoice_amount_tax}, notax: {posted_settlement_invoice_amount_notax}")
-            _logger.info(f"Paid settlement bill amounts - tax: {posted_settlement_bill_amount_tax}, notax: {posted_settlement_bill_amount_notax}")
-    
-            # 步骤3：统计应记账总额
-            # 获取所有相关的发票行，而不是全局的 move lines
-            all_invoices = self.env['account.move'].search([
-                ('company_id', '=', sales_company.id),
-                ('invoice_date', '=', settlement_date),
-                ('operating_company_id', '=', operating_company.id),
-                ('state', '=', 'posted'),
+            exempt += sign * exempt_gross
+            taxable += sign * (move.amount_total - exempt_gross)
+            tax += sign * move.amount_tax
+        return taxable, exempt, tax
+
+    def _daily_settlement_scope(self, operator, seller, day):
+        # A write gives Repeatable Read an actual version conflict. An advisory
+        # lock alone cannot refresh a transaction that started before its peer.
+        self.env.cr.execute('UPDATE res_company SET write_date=write_date WHERE id=%s', [seller.id])
+        sources = self._daily_settlement_sources(operator, seller, day)
+        legs = []
+        for company, other, directions in (
+            (operator, seller, ('out_invoice', 'out_refund')),
+            (seller, operator, ('in_invoice', 'in_refund')),
+        ):
+            docs = self.sudo().with_company(company).search([
+                ('company_id', '=', company.id), ('partner_id', '=', other.partner_id.id),
+                ('invoice_date', '=', day), ('move_type', 'in', directions),
+                ('invoice_origin', 'in', ('Daily Settlement', 'Daily Settlement Adjustment')),
+                ('state', 'in', ('draft', 'posted', 'cancel')),
             ])
-            
-            # 合并所有相关发票的 invoice_line_ids
-            all_invoice_lines = all_invoices.mapped('invoice_line_ids')
+            legs.append(docs)
+        activation = fields.Datetime.to_datetime(self.env['ir.config_parameter'].sudo().get_param(
+            'odoo_enhance_st.daily_settlement_hotfix_from'
+        ))
+        # The confirmed incident stays under review regardless of deployment configuration.
+        protected = (operator.id, seller.id, fields.Date.to_string(day)) == (9, 2, '2025-08-08')
+        protected |= bool(activation and any(
+            m.invoice_origin == 'Daily Settlement Adjustment' and m.create_date < activation
+            for leg in legs for m in leg
+        ))
 
-            # 计算含税和不含税的总金额（应记账总额）
-            total_amount_tax = sum(
-                line.price_total
-                for line in all_invoice_lines
-                if line.tax_ids and any(tax.amount > 0 for tax in line.tax_ids)
+        currency = operator.currency_id
+        booked = []
+        has_reversal = False
+        invalid_legs = False
+        has_active_legs = False
+        for leg in legs:
+            effective = leg.filtered(lambda m: m.state != 'cancel')
+            children = leg.reversal_move_id.filtered(lambda m: m.state == 'posted')
+            while children - effective:
+                effective |= children
+                children = children.reversal_move_id.filtered(lambda m: m.state == 'posted')
+            invalid_legs |= any(
+                m.state != 'posted' or m.date != day or m.invoice_date != day
+                or m.currency_id != currency or m.company_id != leg.company_id
+                or m.partner_id != leg.partner_id for m in effective
             )
-            total_amount_notax = sum(
-                line.price_total
-                for line in all_invoice_lines
-                if not line.tax_ids or all(tax.amount == 0 for tax in line.tax_ids)
-            )
-    
-            _logger.info(f"Total Amount with Tax: {total_amount_tax}, Total Amount without Tax: {total_amount_notax}")
-    
-            # 步骤4：计算差异
-            # 对于结算发票：应记账总额 - 已paid过的结算发票总额 = 差异
-            diff_amount_tax_invoice = total_amount_tax - posted_settlement_invoice_amount_tax
-            diff_amount_notax_invoice = total_amount_notax - posted_settlement_invoice_amount_notax
-            
-            # 对于结算账单：应记账总额 - 已paid过的结算账单总额 = 差异
-            diff_amount_tax_bill = total_amount_tax - posted_settlement_bill_amount_tax
-            diff_amount_notax_bill = total_amount_notax - posted_settlement_bill_amount_notax
-            
-            _logger.info(f"Difference for invoice - tax: {diff_amount_tax_invoice}, notax: {diff_amount_notax_invoice}")
-            _logger.info(f"Difference for bill - tax: {diff_amount_tax_bill}, notax: {diff_amount_notax_bill}")
-    
-            # 步骤5：根据差异生成新的记录
-            # 对于结算发票：如果差异不为0，创建新的发票或adjustment
-            if abs(diff_amount_tax_invoice) > 0.01 or abs(diff_amount_notax_invoice) > 0.01:
-                if paid_settlement_invoices:
-                    # 如果存在已paid的结算发票，创建adjustment发票
-                    _logger.info("Creating adjustment Invoice for paid settlement invoices")
-                    self._create_settlement_adjustment_invoice(
-                        operating_company, sales_company, settlement_date,
-                        diff_amount_tax_invoice, diff_amount_notax_invoice
-                    )
-                else:
-                    # 如果没有已paid的结算发票，创建新的结算发票
-                    _logger.info("Creating new Invoice")
-                    self._create_settlement_invoice(
-                        operating_company, sales_company, settlement_date,
-                        diff_amount_tax_invoice, diff_amount_notax_invoice
-                    )
+            has_active_legs |= bool(effective)
+            has_reversal |= bool(effective.reversed_entry_id)
+            booked.append(effective.filtered(lambda m: m.state == 'posted')._daily_settlement_totals())
+
+        expected = sources._daily_settlement_totals()
+        deltas = [tuple(currency.round(a-b) for a, b in zip(expected, leg)) for leg in booked]
+        if protected:
+            if invalid_legs or any(any(delta) for delta in deltas):
+                def breakdown(amounts):
+                    gross = sum(amounts[:2])
+                    return tuple(round(currency.round(value), currency.decimal_places)
+                                 for value in (gross - amounts[2], amounts[2], gross))
+
+                _logger.warning(
+                    'DAILY_SETTLEMENT_HISTORICAL_REVIEW operator=%s seller=%s day=%s currency=%s '
+                    'amount_order=untaxed,tax,gross expected=%s booked=%s difference=%s',
+                    operator.id, seller.id, day, currency.name, breakdown(expected),
+                    [breakdown(leg) for leg in booked], [breakdown(delta) for delta in deltas],
+                )
+            return
+
+        if currency != seller.currency_id or any(m.currency_id != currency for m in sources):
+            raise UserError(_('Daily Settlement currency requires finance review.'))
+        if any(m.date.replace(day=1) != day.replace(day=1) for m in sources):
+            raise UserError(_('A source GL period differs from the Daily Settlement date.'))
+        if invalid_legs:
+            raise UserError(_('Daily Settlement has a draft, reversal, currency or accounting date requiring review.'))
+        if deltas[0] != deltas[1]:
+            raise UserError(_('Daily Settlement legs differ. Accounting review is required.'))
+
+        delta = deltas[0]
+        if not any(delta):
+            return
+        if has_reversal:
+            raise UserError(_('Daily Settlement already has an explicit reversal. Finance must review the remaining difference.'))
+
+        model = self.sudo().with_context(allowed_company_ids=[operator.id, seller.id])
+        with self.env.cr.savepoint():
+            if not has_active_legs and sum(delta[:2]) >= 0:
+                pair = (
+                    model._create_settlement_invoice(operator, seller, day, *delta[:2]),
+                    model._create_settlement_bill(seller, operator, day, *delta[:2]),
+                )
             else:
-                _logger.info("No difference for invoice, skipping creation")
-            
-            # 对于结算账单：如果差异不为0，创建新的账单或adjustment
-            if abs(diff_amount_tax_bill) > 0.01 or abs(diff_amount_notax_bill) > 0.01:
-                if paid_settlement_bills:
-                    # 如果存在已paid的结算账单，创建adjustment账单
-                    _logger.info("Creating adjustment Bill for paid settlement bills")
-                    self._create_settlement_adjustment_bill(
-                        sales_company, operating_company, settlement_date,
-                        diff_amount_tax_bill, diff_amount_notax_bill
-                    )
-                else:
-                    # 如果没有已paid的结算账单，创建新的结算账单
-                    _logger.info("Creating new Bill")
-                    self._create_settlement_bill(
-                        sales_company, operating_company, settlement_date,
-                        diff_amount_tax_bill, diff_amount_notax_bill
-                    )
-            else:
-                _logger.info("No difference for bill, skipping creation")
-    
+                pair = (
+                    model._create_settlement_adjustment_invoice(operator, seller, day, *delta[:2]),
+                    model._create_settlement_adjustment_bill(seller, operator, day, *delta[:2]),
+                )
+            for leg in pair:
+                if (not leg or leg.state != 'posted' or leg.date != day or leg.invoice_date != day
+                        or any(not currency.is_zero(a-b)
+                               for a, b in zip(leg._daily_settlement_totals(), delta))):
+                    raise UserError(_('Daily Settlement source amounts, tax or accounting date did not match.'))
+
+    def _update_daily_settlement(self):
+        scopes = {
+            (operator.id, move.company_id.id, move.invoice_date)
+            for move in self.filtered(lambda m: m.state == 'posted' and m.invoice_date)
+            for operator in [move._daily_settlement_operator()] if operator and operator != move.company_id
+        }
+        companies = self.env['res.company']
+        for operator_id, seller_id, day in sorted(scopes, key=lambda scope: (scope[1], scope[0], scope[2])):
+            self._daily_settlement_scope(companies.browse(operator_id), companies.browse(seller_id), day)
+
+    def _post(self, soft=True):
+        if self.env.context.get('defer_daily_settlement'):
+            return super()._post(soft=soft)
+        posted = super(AccountInvoice, self.with_context(defer_daily_settlement=True))._post(soft=soft)
+        posted.with_env(self.env)._update_daily_settlement()
+        return posted.with_env(self.env)
+
     def _create_settlement_invoice(self, operating_company, sales_company, settlement_date, amount_tax, amount_notax):
         """创建新的结算发票"""
         product_with_tax, income_account_tax, taxes = self._get_product_and_accounts(
@@ -458,7 +408,7 @@ class AccountInvoice(models.Model):
         
         invoice_line_ids = []
         # 只有当含税金额大于0时才添加含税行
-        if abs(amount_tax) > 0.01:
+        if not operating_company.currency_id.is_zero(amount_tax):
             invoice_line_ids.append((0, 0, {
                 'product_id': product_with_tax.id,
                 'quantity': 1.0,
@@ -469,7 +419,7 @@ class AccountInvoice(models.Model):
             }))
         
         # 只有当不含税金额大于0时才添加不含税行
-        if abs(amount_notax) > 0.01:
+        if not operating_company.currency_id.is_zero(amount_notax):
             invoice_line_ids.append((0, 0, {
                 'product_id': product_without_tax.id,
                 'quantity': 1.0,
@@ -510,7 +460,7 @@ class AccountInvoice(models.Model):
         
         invoice_line_ids = []
         # 只有当含税金额大于0时才添加含税行
-        if abs(amount_tax) > 0.01:
+        if not operating_company.currency_id.is_zero(amount_tax):
             invoice_line_ids.append((0, 0, {
                 'product_id': product_with_tax_sales.id,
                 'quantity': 1.0,
@@ -521,7 +471,7 @@ class AccountInvoice(models.Model):
             }))
         
         # 只有当不含税金额大于0时才添加不含税行
-        if abs(amount_notax) > 0.01:
+        if not operating_company.currency_id.is_zero(amount_notax):
             invoice_line_ids.append((0, 0, {
                 'product_id': product_without_tax_sales.id,
                 'quantity': 1.0,
@@ -562,7 +512,7 @@ class AccountInvoice(models.Model):
         
         invoice_line_ids = []
         # 根据差异的正负决定是增加还是减少
-        if abs(diff_amount_tax) > 0.01:
+        if not operating_company.currency_id.is_zero(diff_amount_tax):
             quantity = 1.0 if diff_amount_tax > 0 else -1.0
             invoice_line_ids.append((0, 0, {
                 'product_id': product_with_tax.id,
@@ -573,7 +523,7 @@ class AccountInvoice(models.Model):
                 'tax_ids': [(6, 0, taxes.ids)] if taxes else []
             }))
         
-        if abs(diff_amount_notax) > 0.01:
+        if not operating_company.currency_id.is_zero(diff_amount_notax):
             quantity = 1.0 if diff_amount_notax > 0 else -1.0
             invoice_line_ids.append((0, 0, {
                 'product_id': product_without_tax.id,
@@ -584,9 +534,13 @@ class AccountInvoice(models.Model):
                 'tax_ids': []
             }))
         
+        refund = operating_company.currency_id.compare_amounts(diff_amount_tax + diff_amount_notax, 0) < 0
+        if refund:
+            for _, _, values in invoice_line_ids:
+                values['quantity'] = -values['quantity']
         if invoice_line_ids:
             invoice_vals = {
-                'move_type': 'out_invoice',
+                'move_type': 'out_refund' if refund else 'out_invoice',
                 'partner_id': sales_company.partner_id.id,
                 'company_id': operating_company.id,
                 'journal_id': operating_journal.id,
@@ -615,7 +569,7 @@ class AccountInvoice(models.Model):
         
         invoice_line_ids = []
         # 根据差异的正负决定是增加还是减少
-        if abs(diff_amount_tax) > 0.01:
+        if not operating_company.currency_id.is_zero(diff_amount_tax):
             quantity = 1.0 if diff_amount_tax > 0 else -1.0
             invoice_line_ids.append((0, 0, {
                 'product_id': product_with_tax_sales.id,
@@ -626,7 +580,7 @@ class AccountInvoice(models.Model):
                 'tax_ids': [(6, 0, supplier_taxes.ids)] if supplier_taxes else []
             }))
         
-        if abs(diff_amount_notax) > 0.01:
+        if not operating_company.currency_id.is_zero(diff_amount_notax):
             quantity = 1.0 if diff_amount_notax > 0 else -1.0
             invoice_line_ids.append((0, 0, {
                 'product_id': product_without_tax_sales.id,
@@ -637,9 +591,13 @@ class AccountInvoice(models.Model):
                 'tax_ids': []
             }))
         
+        refund = operating_company.currency_id.compare_amounts(diff_amount_tax + diff_amount_notax, 0) < 0
+        if refund:
+            for _, _, values in invoice_line_ids:
+                values['quantity'] = -values['quantity']
         if invoice_line_ids:
             bill_vals = {
-                'move_type': 'in_invoice',
+                'move_type': 'in_refund' if refund else 'in_invoice',
                 'partner_id': operating_company.partner_id.id,
                 'company_id': sales_company.id,
                 'journal_id': sales_journal.id,
@@ -700,6 +658,8 @@ class AccountInvoice(models.Model):
                 
                 _logger.info(f"Completed billing update for invoice {record.name}")
                 
+            except OperationalError:
+                raise
             except Exception as e:
                 _logger.error(f"处理发票状态变化时发生错误: {str(e)}")
                 # 记录错误但不中断流程
@@ -1084,6 +1044,8 @@ class AccountInvoice(models.Model):
                 try:
                     customer_bill.action_post()
                     _logger.info(f"Auto-confirmed merged Customer Bill: {customer_bill.id} to posted state")
+                except OperationalError:
+                    raise
                 except Exception as e:
                     _logger.error(f"Failed to auto-confirm merged Customer Bill {customer_bill.id}: {str(e)}")
                     # 即使自动确认失败，也不影响账单创建
@@ -1149,6 +1111,8 @@ class AccountInvoice(models.Model):
             try:
                 credit_refund.action_post()
                 _logger.info(f"Auto-confirmed Credit Note Refund: {credit_refund.id} to posted state")
+            except OperationalError:
+                raise
             except Exception as e:
                 _logger.error(f"Failed to auto-confirm Credit Note Refund {credit_refund.id}: {str(e)}")
                 # 即使自动确认失败，也不影响退款单创建
@@ -1271,10 +1235,11 @@ class AccountInvoice(models.Model):
 
     def action_post(self):
         # 调用父类的 action_post 方法
-        super(AccountInvoice, self).action_post()
+        records = self.with_context(defer_daily_settlement=True)
+        result = super(AccountInvoice, records).action_post()
 
         # 对于每个发票，将其日期设置为对应销售订单的订单日期
-        for record in self:
+        for record in records:
             # 检查是否存在源销售订单
             if record.invoice_origin:
                 sale_order = self.env['sale.order'].search([('name', '=', record.invoice_origin)], limit=1)
@@ -1298,6 +1263,9 @@ class AccountInvoice(models.Model):
                         'invoice_date': sale_order.date_order.astimezone(timezone('america/toronto')).date(),
                         'invoice_date_due': sale_order.date_order.astimezone(timezone('america/toronto')).date(),
                     })
+        if not self.env.context.get('defer_daily_settlement'):
+            self._update_daily_settlement()
+        return result
 
 class AccountInvoiceLine(models.Model):
     _inherit = "account.move.line"
