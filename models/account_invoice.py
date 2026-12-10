@@ -423,8 +423,8 @@ class AccountInvoice(models.Model):
         if expected_tax is None:
             return
         currency = self.currency_id
-        difference = currency.round(expected_tax - self.amount_tax)
-        if not difference or abs(difference) > currency.rounding:
+        tax_difference = currency.round(expected_tax - self.amount_tax)
+        if abs(tax_difference) > currency.rounding:
             return
         taxable_line = self.invoice_line_ids.filtered('tax_ids')
         if len(taxable_line) != 1 or len(taxable_line.tax_ids) != 1:
@@ -432,7 +432,8 @@ class AccountInvoice(models.Model):
         tax = taxable_line.tax_ids
         if tax.amount_type != 'percent' or tax.price_include:
             return
-        if not currency.is_zero(taxable_line.price_total - taxable_gross):
+        gross_difference = currency.round(taxable_gross - taxable_line.price_total)
+        if abs(gross_difference) > currency.rounding or not (tax_difference or gross_difference):
             return
 
         # Preserve source net and gross when aggregating individually rounded customer taxes.
