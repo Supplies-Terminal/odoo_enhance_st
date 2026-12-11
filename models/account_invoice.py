@@ -352,13 +352,17 @@ class AccountInvoice(models.Model):
             raise UserError(_('Daily Settlement legs differ. Accounting review is required.'))
 
         delta = deltas[0]
-        # An exempt increment cannot carry a residual tax cent from the booked taxable gross.
-        if has_active_legs and not delta[0] and 0 < abs(delta[2]) <= currency.rounding:
+        # Leave a residual tax cent on the existing settlement when the taxable base
+        # has no increment or the taxable gross itself has no increment.
+        taxable_gross, exempt_gross, tax = delta
+        if (has_active_legs and not has_reversal and 0 < abs(tax) <= currency.rounding
+                and (not taxable_gross or currency.is_zero(taxable_gross - tax))):
             _logger.info(
-                'DAILY_SETTLEMENT_TAX_ROUNDING operator=%s seller=%s day=%s currency=%s tax_difference=%s',
-                operator.id, seller.id, day, currency.name, delta[2],
+                'DAILY_SETTLEMENT_TAX_ROUNDING operator=%s seller=%s day=%s currency=%s '
+                'tax_difference=%s taxable_gross_difference=%s',
+                operator.id, seller.id, day, currency.name, tax, taxable_gross,
             )
-            delta = (delta[0], delta[1], 0.0)
+            delta = (0.0, exempt_gross, 0.0)
         if not any(delta):
             return
         if has_reversal:
