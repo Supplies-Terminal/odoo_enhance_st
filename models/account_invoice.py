@@ -377,17 +377,20 @@ class AccountInvoice(models.Model):
             )
 
         model = self.sudo().with_context(allowed_company_ids=[operator.id, seller.id])
+        source_taxes = sources.invoice_line_ids.tax_ids.flatten_taxes_hierarchy().filtered('amount')
+        taxable_gross, exempt_gross, tax = delta
+        adjustment = has_active_legs or currency.compare_amounts(taxable_gross + exempt_gross, 0) < 0
         with self.env.cr.savepoint():
-            if not has_active_legs and sum(delta[:2]) >= 0:
-                pair = (
-                    model._create_settlement_invoice(operator, seller, day, *delta[:2], expected_tax=delta[2]),
-                    model._create_settlement_bill(seller, operator, day, *delta[:2], expected_tax=delta[2]),
-                )
-            else:
-                pair = (
-                    model._create_settlement_adjustment_invoice(operator, seller, day, *delta[:2]),
-                    model._create_settlement_adjustment_bill(seller, operator, day, *delta[:2]),
-                )
+            pair = (
+                model._create_daily_settlement_move(
+                    operator, seller, day, taxable_gross, exempt_gross, tax, source_taxes,
+                    is_sale=True, adjustment=adjustment,
+                ),
+                model._create_daily_settlement_move(
+                    seller, operator, day, taxable_gross, exempt_gross, tax, source_taxes,
+                    is_sale=False, adjustment=adjustment,
+                ),
+            )
             for leg in pair:
                 actual = leg._daily_settlement_totals() if leg else None
                 if (leg and leg.state == 'posted' and leg.date == day and leg.invoice_date == day
@@ -422,255 +425,74 @@ class AccountInvoice(models.Model):
         posted.with_env(self.env)._update_daily_settlement()
         return posted.with_env(self.env)
 
-    def _apply_daily_settlement_tax_rounding(self, taxable_gross, expected_tax):
-        self.ensure_one()
-        if expected_tax is None:
-            return
-        currency = self.currency_id
-        tax_difference = currency.round(expected_tax - self.amount_tax)
-        if abs(tax_difference) > currency.rounding:
-            return
-        taxable_line = self.invoice_line_ids.filtered('tax_ids')
-        if len(taxable_line) != 1 or len(taxable_line.tax_ids) != 1:
-            return
-        tax = taxable_line.tax_ids
-        if tax.amount_type != 'percent' or tax.price_include:
-            return
-        gross_difference = currency.round(taxable_gross - taxable_line.price_total)
-        if abs(gross_difference) > currency.rounding or not (tax_difference or gross_difference):
-            return
+    def _create_daily_settlement_move(self, company, counterparty, day, taxable_gross, exempt_gross,
+                                      posted_tax, source_taxes, *, is_sale, adjustment):
+        currency = company.currency_id
+        refund = currency.compare_amounts(taxable_gross + exempt_gross, 0) < 0
+        sign = -1 if refund else 1
+        direction = 'out' if is_sale else 'in'
+        account_type = 'income' if is_sale else 'expense'
+        journal = self.env['account.journal'].sudo().search([
+            ('company_id', '=', company.id),
+            ('type', '=', 'sale' if is_sale else 'purchase'),
+        ], limit=1)
 
-        # Preserve source net and gross when aggregating individually rounded customer taxes.
-        self.write({'invoice_line_ids': [(1, taxable_line.id, {'price_unit': taxable_gross - expected_tax})]})
+        taxable_base = currency.round(taxable_gross - posted_tax)
+        lines = []
+        settlement_taxes = self.env['account.tax']
+        if taxable_base or posted_tax:
+            product, account, settlement_taxes = self._get_product_and_accounts(
+                company, 'Daily Settlement Products with TAX', account_type,
+            )
+            lines.append((0, 0, {
+                'product_id': product.id, 'account_id': account.id,
+                'name': _('Adjustment - %s') % product.name if adjustment else product.name,
+                'quantity': 1, 'price_unit': sign * taxable_base,
+                'tax_ids': [(6, 0, settlement_taxes.ids)],
+            }))
+        if exempt_gross:
+            product, account, _exempt_taxes = self._get_product_and_accounts(
+                company, 'Daily Settlement Products without TAX', account_type,
+            )
+            lines.append((0, 0, {
+                'product_id': product.id, 'account_id': account.id,
+                'name': _('Adjustment - %s') % product.name if adjustment else product.name,
+                'quantity': 1, 'price_unit': sign * exempt_gross,
+                'tax_ids': [(6, 0, [])],
+            }))
+
+        move = self.env['account.move'].with_company(company).create({
+            'move_type': '%s_%s' % (direction, 'refund' if refund else 'invoice'),
+            'partner_id': counterparty.partner_id.id,
+            'company_id': company.id,
+            'journal_id': journal.id,
+            'invoice_date': day,
+            'invoice_origin': 'Daily Settlement Adjustment' if adjustment else 'Daily Settlement',
+            'invoice_line_ids': lines,
+        })
+        move._apply_daily_settlement_posted_tax(sign * posted_tax, settlement_taxes, source_taxes)
+        move.action_post()
+        _logger.info('Created %s %s: %s', move.invoice_origin, move.move_type, move.id)
+        return move
+
+    def _apply_daily_settlement_posted_tax(self, posted_tax, settlement_taxes, source_taxes):
+        self.ensure_one()
+        if self.currency_id.compare_amounts(self.amount_tax, posted_tax) == 0:
+            return
+        # Match per-invoice rounding only for the same simple percentage tax.
+        if (len(settlement_taxes) != 1 or not source_taxes
+                or any(tax.amount_type != 'percent' or tax.price_include or tax.include_base_amount
+                       or tax.amount != settlement_taxes.amount for tax in source_taxes | settlement_taxes)):
+            raise UserError(_('Daily Settlement tax configuration differs from the source. Accounting review is required.'))
+
         totals = json.loads(self.tax_totals_json)
         groups = [group for subtotal in totals['groups_by_subtotal'].values() for group in subtotal]
-        if len(groups) == 1:
-            groups[0]['tax_group_amount'] = expected_tax
-            draft = self.with_context(check_move_validity=False)
-            draft.tax_totals_json = json.dumps(totals)
-            draft._onchange_tax_totals_json()
-
-    def _create_settlement_invoice(self, operating_company, sales_company, settlement_date, amount_tax, amount_notax,
-                                   expected_tax=None):
-        """创建新的结算发票"""
-        product_with_tax, income_account_tax, taxes = self._get_product_and_accounts(
-            operating_company, 'Daily Settlement Products with TAX', 'income'
-        )
-        product_without_tax, income_account_notax, _ = self._get_product_and_accounts(
-            operating_company, 'Daily Settlement Products without TAX', 'income'
-        )
-        operating_journal = self.env['account.journal'].sudo().search([
-            ('type', '=', 'sale'),
-            ('company_id', '=', operating_company.id)
-        ], limit=1)
-        
-        invoice_line_ids = []
-        # 只有当含税金额大于0时才添加含税行
-        if not operating_company.currency_id.is_zero(amount_tax):
-            invoice_line_ids.append((0, 0, {
-                'product_id': product_with_tax.id,
-                'quantity': 1.0,
-                'price_unit': amount_tax / (1 + sum(tax.amount/100.0 for tax in taxes)) if taxes else amount_tax,
-                'name': product_with_tax.name,
-                'account_id': income_account_tax.id,
-                'tax_ids': [(6, 0, taxes.ids)] if taxes else []
-            }))
-        
-        # 只有当不含税金额大于0时才添加不含税行
-        if not operating_company.currency_id.is_zero(amount_notax):
-            invoice_line_ids.append((0, 0, {
-                'product_id': product_without_tax.id,
-                'quantity': 1.0,
-                'price_unit': amount_notax,
-                'name': product_without_tax.name,
-                'account_id': income_account_notax.id,
-                'tax_ids': []
-            }))
-        
-        if invoice_line_ids:
-            invoice_vals = {
-                'move_type': 'out_invoice',
-                'partner_id': sales_company.partner_id.id,
-                'company_id': operating_company.id,
-                'journal_id': operating_journal.id,
-                'invoice_date': settlement_date,
-                'invoice_origin': 'Daily Settlement',
-                'invoice_line_ids': invoice_line_ids
-            }
-            settlement_invoice = self.env['account.move'].with_company(operating_company.id).create(invoice_vals)
-            settlement_invoice._apply_daily_settlement_tax_rounding(amount_tax, expected_tax)
-            settlement_invoice.action_post()
-            _logger.info(f"Created new settlement Invoice: {settlement_invoice.id}")
-            return settlement_invoice
-        return None
-    
-    def _create_settlement_bill(self, sales_company, operating_company, settlement_date, amount_tax, amount_notax,
-                                expected_tax=None):
-        """创建新的结算账单"""
-        product_with_tax_sales, expense_account_tax, supplier_taxes = self._get_product_and_accounts(
-            sales_company, 'Daily Settlement Products with TAX', 'expense'
-        )
-        product_without_tax_sales, expense_account_notax, _ = self._get_product_and_accounts(
-            sales_company, 'Daily Settlement Products without TAX', 'expense'
-        )
-        sales_journal = self.env['account.journal'].sudo().search([
-            ('type', '=', 'purchase'),
-            ('company_id', '=', sales_company.id)
-        ], limit=1)
-        
-        invoice_line_ids = []
-        # 只有当含税金额大于0时才添加含税行
-        if not operating_company.currency_id.is_zero(amount_tax):
-            invoice_line_ids.append((0, 0, {
-                'product_id': product_with_tax_sales.id,
-                'quantity': 1.0,
-                'price_unit': amount_tax / (1 + sum(tax.amount/100.0 for tax in supplier_taxes)) if supplier_taxes else amount_tax,
-                'name': product_with_tax_sales.name,
-                'account_id': expense_account_tax.id,
-                'tax_ids': [(6, 0, supplier_taxes.ids)] if supplier_taxes else []
-            }))
-        
-        # 只有当不含税金额大于0时才添加不含税行
-        if not operating_company.currency_id.is_zero(amount_notax):
-            invoice_line_ids.append((0, 0, {
-                'product_id': product_without_tax_sales.id,
-                'quantity': 1.0,
-                'price_unit': amount_notax,
-                'name': product_without_tax_sales.name,
-                'account_id': expense_account_notax.id,
-                'tax_ids': []
-            }))
-        
-        if invoice_line_ids:
-            bill_vals = {
-                'move_type': 'in_invoice',
-                'partner_id': operating_company.partner_id.id,
-                'company_id': sales_company.id,
-                'journal_id': sales_journal.id,
-                'invoice_date': settlement_date,
-                'invoice_origin': 'Daily Settlement',
-                'invoice_line_ids': invoice_line_ids
-            }
-            settlement_bill = self.env['account.move'].with_company(sales_company.id).create(bill_vals)
-            settlement_bill._apply_daily_settlement_tax_rounding(amount_tax, expected_tax)
-            settlement_bill.action_post()
-            _logger.info(f"Created new settlement Bill: {settlement_bill.id}")
-            return settlement_bill
-        return None
-    
-    def _create_settlement_adjustment_invoice(self, operating_company, sales_company, settlement_date, diff_amount_tax, diff_amount_notax):
-        """创建结算发票的adjustment（当存在已paid的结算发票时）"""
-        product_with_tax, income_account_tax, taxes = self._get_product_and_accounts(
-            operating_company, 'Daily Settlement Products with TAX', 'income'
-        )
-        product_without_tax, income_account_notax, _ = self._get_product_and_accounts(
-            operating_company, 'Daily Settlement Products without TAX', 'income'
-        )
-        operating_journal = self.env['account.journal'].sudo().search([
-            ('type', '=', 'sale'),
-            ('company_id', '=', operating_company.id)
-        ], limit=1)
-        
-        invoice_line_ids = []
-        # 根据差异的正负决定是增加还是减少
-        if not operating_company.currency_id.is_zero(diff_amount_tax):
-            quantity = 1.0 if diff_amount_tax > 0 else -1.0
-            invoice_line_ids.append((0, 0, {
-                'product_id': product_with_tax.id,
-                'quantity': quantity,
-                'price_unit': abs(diff_amount_tax) / (1 + sum(tax.amount/100.0 for tax in taxes)) if taxes else abs(diff_amount_tax),
-                'name': f"Adjustment - {product_with_tax.name}",
-                'account_id': income_account_tax.id,
-                'tax_ids': [(6, 0, taxes.ids)] if taxes else []
-            }))
-        
-        if not operating_company.currency_id.is_zero(diff_amount_notax):
-            quantity = 1.0 if diff_amount_notax > 0 else -1.0
-            invoice_line_ids.append((0, 0, {
-                'product_id': product_without_tax.id,
-                'quantity': quantity,
-                'price_unit': abs(diff_amount_notax),
-                'name': f"Adjustment - {product_without_tax.name}",
-                'account_id': income_account_notax.id,
-                'tax_ids': []
-            }))
-        
-        refund = operating_company.currency_id.compare_amounts(diff_amount_tax + diff_amount_notax, 0) < 0
-        if refund:
-            for _, _, values in invoice_line_ids:
-                values['quantity'] = -values['quantity']
-        if invoice_line_ids:
-            invoice_vals = {
-                'move_type': 'out_refund' if refund else 'out_invoice',
-                'partner_id': sales_company.partner_id.id,
-                'company_id': operating_company.id,
-                'journal_id': operating_journal.id,
-                'invoice_date': settlement_date,
-                'invoice_origin': 'Daily Settlement Adjustment',
-                'invoice_line_ids': invoice_line_ids
-            }
-            adjustment_invoice = self.env['account.move'].with_company(operating_company.id).create(invoice_vals)
-            adjustment_invoice.action_post()
-            _logger.info(f"Created adjustment Invoice: {adjustment_invoice.id}")
-            return adjustment_invoice
-        return None
-    
-    def _create_settlement_adjustment_bill(self, sales_company, operating_company, settlement_date, diff_amount_tax, diff_amount_notax):
-        """创建结算账单的adjustment（当存在已paid的结算账单时）"""
-        product_with_tax_sales, expense_account_tax, supplier_taxes = self._get_product_and_accounts(
-            sales_company, 'Daily Settlement Products with TAX', 'expense'
-        )
-        product_without_tax_sales, expense_account_notax, _ = self._get_product_and_accounts(
-            sales_company, 'Daily Settlement Products without TAX', 'expense'
-        )
-        sales_journal = self.env['account.journal'].sudo().search([
-            ('type', '=', 'purchase'),
-            ('company_id', '=', sales_company.id)
-        ], limit=1)
-        
-        invoice_line_ids = []
-        # 根据差异的正负决定是增加还是减少
-        if not operating_company.currency_id.is_zero(diff_amount_tax):
-            quantity = 1.0 if diff_amount_tax > 0 else -1.0
-            invoice_line_ids.append((0, 0, {
-                'product_id': product_with_tax_sales.id,
-                'quantity': quantity,
-                'price_unit': abs(diff_amount_tax) / (1 + sum(tax.amount/100.0 for tax in supplier_taxes)) if supplier_taxes else abs(diff_amount_tax),
-                'name': f"Adjustment - {product_with_tax_sales.name}",
-                'account_id': expense_account_tax.id,
-                'tax_ids': [(6, 0, supplier_taxes.ids)] if supplier_taxes else []
-            }))
-        
-        if not operating_company.currency_id.is_zero(diff_amount_notax):
-            quantity = 1.0 if diff_amount_notax > 0 else -1.0
-            invoice_line_ids.append((0, 0, {
-                'product_id': product_without_tax_sales.id,
-                'quantity': quantity,
-                'price_unit': abs(diff_amount_notax),
-                'name': f"Adjustment - {product_without_tax_sales.name}",
-                'account_id': expense_account_notax.id,
-                'tax_ids': []
-            }))
-        
-        refund = operating_company.currency_id.compare_amounts(diff_amount_tax + diff_amount_notax, 0) < 0
-        if refund:
-            for _, _, values in invoice_line_ids:
-                values['quantity'] = -values['quantity']
-        if invoice_line_ids:
-            bill_vals = {
-                'move_type': 'in_refund' if refund else 'in_invoice',
-                'partner_id': operating_company.partner_id.id,
-                'company_id': sales_company.id,
-                'journal_id': sales_journal.id,
-                'invoice_date': settlement_date,
-                'invoice_origin': 'Daily Settlement Adjustment',
-                'invoice_line_ids': invoice_line_ids
-            }
-            adjustment_bill = self.env['account.move'].with_company(sales_company.id).create(bill_vals)
-            adjustment_bill.action_post()
-            _logger.info(f"Created adjustment Bill: {adjustment_bill.id}")
-            return adjustment_bill
-        return None
+        if len(groups) != 1:
+            raise UserError(_('Daily Settlement tax group requires accounting review.'))
+        groups[0]['tax_group_amount'] = posted_tax
+        draft = self.with_context(check_move_validity=False)
+        draft.tax_totals_json = json.dumps(totals)
+        draft._onchange_tax_totals_json()
 
     def _handle_invoice_state_change(self, target_date=None):
         """统一处理发票状态变化
