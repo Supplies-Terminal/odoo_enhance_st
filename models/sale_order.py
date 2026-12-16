@@ -455,6 +455,7 @@ class SaleOrder(models.Model):
                 raise UserError("Sold Company must be set on the sale order before creating an invoice.")
 
             # 准备发票的值
+            pair_values = order._kst_pair_invoice_values() if hasattr(order, '_kst_pair_invoice_values') else {}
             invoice_vals = {
                 'move_type': 'out_invoice',
                 'partner_id': order.partner_id.id,
@@ -463,9 +464,12 @@ class SaleOrder(models.Model):
                 'company_id': order.sale_company_id.id,
                 'operating_company_id': order.company_id.id,
                 'invoice_line_ids': [],
+                **pair_values,
             }
 
             for line in order.order_line:
+                if pair_values and line.display_type:
+                    continue
                 # 获取商品的收入账户，根据公司的不同可能不同
                 account_id = line.product_id.with_company(order.sale_company_id.id).property_account_income_id.id or line.product_id.categ_id.with_company(order.sale_company_id.id).property_account_income_categ_id.id
 
@@ -491,6 +495,8 @@ class SaleOrder(models.Model):
                     'account_id': account_id,
                     'tax_ids': [(6, 0, taxes.ids)]  # 添加税务信息
                 }
+                if pair_values:
+                    invoice_line_vals.update(order._kst_pair_invoice_line_values(line))
                 invoice_vals['invoice_line_ids'].append((0, 0, invoice_line_vals))
 
             # 使用with_context来确保环境为销售公司
